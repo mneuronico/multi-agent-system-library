@@ -60,6 +60,7 @@ import copy
 import subprocess
 import abc
 import wave
+import zlib
 
 try:
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -74,6 +75,20 @@ if not any(isinstance(h, logging.StreamHandler) for h in logger.handlers):
     _h = logging.StreamHandler()
     _h.setFormatter(logging.Formatter("%(message)s"))
     logger.addHandler(_h)
+
+
+def decode_history_content(content: Any) -> Any:
+    """Turn a message_history.content value back into text.
+
+    With history_compression on, MAS stores the content compressed with zlib, as a BLOB (bytes);
+    rows written without it are text. Anything reading history files directly (dashboards, stats
+    scripts) can pass every content value through this function.
+    """
+    if isinstance(content, memoryview):
+        content = content.tobytes()
+    if isinstance(content, (bytes, bytearray)):
+        return zlib.decompress(bytes(content)).decode("utf-8")
+    return content
 
 
 
