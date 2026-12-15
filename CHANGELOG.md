@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.5] - 2026-12-15
+
+### Added
+
+- `history_compression` (default off): MAS stores each history row's content compressed with zlib, as a BLOB, when that is smaller. Rows written before keep working, and readers tell the two apart by type. On a real shared history, rows took 18% of their space. Anything that reads history files directly should pass `content` through the new `mas.decode_history_content`; the dashboard does.
+- `history_provider_metadata` (`"full"` by default, or `"compact"`): with `"compact"`, the copy of an agent's output saved to history leaves out the provider's raw response (`raw_response`), the answer text repeated in the metadata (`content`) and the raw usage report (`usage.raw`). Provider, model, status, request id, token counts, cost and errors stay. Agents never saw this metadata (it is removed before building their conversation), and the output the automation goes on using is not modified. On a real shared history it was more than half of the bytes.
+- Both can be set as constructor arguments, in `general_parameters.history_storage` (`compression`, `provider_metadata`) or, with maws, in `runtime.manager_kwargs`.
+
+### Fixed
+
+- Reading a user's shared history opened and scanned every shared-history file, and components read it several times per automation step, so every turn got slower as files piled up: on a deployment with 86 files, about 67 ms per read. MAS now keeps an index of which users each file holds and reads only theirs (1.3 ms on the same files). An entry is used while the file keeps its inode, size and modification time; a newer copy downloaded by maws, or any other change, makes it read again. The manager's own writes update the index directly, under the lock every shared-history write holds.
+
 ## [0.4.4] - 2026-11-18
 
 ### Added

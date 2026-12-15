@@ -123,7 +123,9 @@ class AgentSystemManager:
         history_mode: Optional[str] = None,
         history_rotation: Optional[str] = None,
         history_max_messages: Optional[int] = None,
-        history_period: Optional[Union[str, int, float, timedelta]] = None
+        history_period: Optional[Union[str, int, float, timedelta]] = None,
+        history_compression: Optional[bool] = None,
+        history_provider_metadata: Optional[str] = None
     ):
         # Arguments passed explicitly always win over general_parameters in a JSON config, which in
         # turn win over the library defaults. None means "not passed".
@@ -149,6 +151,8 @@ class AgentSystemManager:
                 "history_rotation": history_rotation,
                 "history_max_messages": history_max_messages,
                 "history_period": history_period,
+                "history_compression": history_compression,
+                "history_provider_metadata": history_provider_metadata,
             }.items()
             if value is not None
         }
@@ -166,6 +170,9 @@ class AgentSystemManager:
         self._shared_history_journal: Optional[List[tuple]] = None
         # Shared-history files written since take_shared_history_dirty_paths() was last called.
         self._shared_history_dirty: set = set()
+        # Which users each shared-history file holds, so a user's history is read from their own
+        # files only: abs path -> (file state, set of user ids, or None when it cannot be told).
+        self._shared_history_user_index: Dict[str, tuple] = {}
         self._variable_lock = threading.RLock()
         self._model_health_lock = threading.RLock()
         self._model_health: Dict[str, Dict[str, Any]] = {}
@@ -179,6 +186,8 @@ class AgentSystemManager:
             rotation=history_rotation,
             max_messages=history_max_messages,
             period=history_period,
+            compression=history_compression,
+            provider_metadata=history_provider_metadata,
         )
         self._usage_logging_enabled = bool(usage_logging)
         self.general_system_description = (
@@ -1575,9 +1584,18 @@ class AgentSystemManager:
         mode: Optional[str] = None,
         rotation: Optional[str] = None,
         max_messages: Optional[int] = None,
-        period: Optional[Union[str, int, float, timedelta]] = None
+        period: Optional[Union[str, int, float, timedelta]] = None,
+        compression: Optional[bool] = None,
+        provider_metadata: Optional[str] = None
     ) -> None:
         self.history_mode = self._normalize_history_mode(mode)
+        self.history_compression = self._parse_history_compression(
+            compression if compression is not None else getattr(self, "history_compression", False)
+        )
+        self.history_provider_metadata = self._normalize_history_provider_metadata(
+            provider_metadata if provider_metadata is not None
+            else getattr(self, "history_provider_metadata", "full")
+        )
         self.history_rotation = self._normalize_history_rotation(rotation)
 
         try:
@@ -1595,6 +1613,70 @@ class AgentSystemManager:
 
     def _history_mode_is_shared(self) -> bool:
         return getattr(self, "history_mode", "per_user") == "shared"
+
+    @staticmethod
+    def _parse_history_compression(value: Any) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str) and value.strip().lower() in {"true", "1", "yes", "on"}:
+            return True
+        if isinstance(value, str) and value.strip().lower() in {"false", "0", "no", "off", ""}:
+            return False
+        if isinstance(value, int):
+            return bool(value)
+        raise ValueError("history_compression must be true or false.")
+
+    @staticmethod
+    def _normalize_history_provider_metadata(value: Any) -> str:
+        normalized = str(value or "full").strip().lower()
+        if normalized not in {"full", "compact"}:
+            raise ValueError("history_provider_metadata must be 'full' or 'compact'.")
+        return normalized
+
+    def _encode_history_content(self, content: Any) -> Any:
+        """What is stored in message_history.content: the text, or with history_compression on,
+        the text compressed with zlib (a BLOB) when that is smaller. Readers tell them apart by type."""
+        if isinstance(content, str) and getattr(self, "history_compression", False):
+            packed = zlib.compress(content.encode("utf-8"), 6)
+            if len(packed) < len(content.encode("utf-8")):
+                return packed
+        return content
+
+    @staticmethod
+    def _decode_history_content(content: Any) -> Any:
+        return decode_history_content(content)
+
+    @staticmethod
+    def _compact_provider_entry(entry: Any) -> Any:
+        # The raw provider response and the answer text (already in the block's content) are what
+        # make agent rows large; the rest (provider, model, status, request id, tokens, errors) stays.
+        if not isinstance(entry, dict):
+            return entry
+        out = {k: v for k, v in entry.items() if k not in ("raw_response", "content")}
+        usage = out.get("usage")
+        if isinstance(usage, dict) and "raw" in usage:
+            out["usage"] = {k: v for k, v in usage.items() if k != "raw"}
+        return out
+
+    def _output_for_history(self, output_value: Any) -> Any:
+        """The copy of an agent's output that is saved to history. With
+        history_provider_metadata='compact' the provider metadata loses the raw response; the
+        output itself, which the automation keeps using, is not modified."""
+        if getattr(self, "history_provider_metadata", "full") != "compact" or not isinstance(output_value, list):
+            return output_value
+        compacted = []
+        for blk in output_value:
+            md = blk.get("metadata") if isinstance(blk, dict) else None
+            if isinstance(md, dict) and ("provider_response" in md or "provider_attempts" in md):
+                md = dict(md)
+                if isinstance(md.get("provider_response"), dict):
+                    md["provider_response"] = self._compact_provider_entry(md["provider_response"])
+                if isinstance(md.get("provider_attempts"), list):
+                    md["provider_attempts"] = [self._compact_provider_entry(a) for a in md["provider_attempts"]]
+                blk = dict(blk)
+                blk["metadata"] = md
+            compacted.append(blk)
+        return compacted
 
     def _history_now_iso(self) -> str:
         tz = getattr(self, "timezone", timezone.utc)
@@ -1650,6 +1732,83 @@ class AgentSystemManager:
             if sequence is not None:
                 paths.append((sequence, db_path))
         return [db_path for _, db_path in sorted(paths)]
+
+    # -------------------------
+    # Which users each shared-history file holds
+    # -------------------------
+    # Reading a user's history used to open and scan every shared file, several times per
+    # automation step, so turns got slower as files piled up. The index lets readers skip the files
+    # a user is not in. An entry is trusted while the file keeps the inode, size and mtime it had
+    # when it was read; anything else (maws downloading a newer copy, a checkpoint) makes it read
+    # again. This manager's own writes update it directly, since rows in the write-ahead log leave
+    # the main file untouched. Building and updating happen under _shared_history_lock, which every
+    # shared-history write holds, so no row can be written between reading a file and indexing it.
+    @staticmethod
+    def _history_file_state(db_path: str) -> Optional[tuple]:
+        try:
+            stat = os.stat(db_path)
+        except OSError:
+            return None
+        return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+    def _read_shared_history_users(self, db_path: str) -> Optional[set]:
+        pooled = getattr(self, "_db_pool", {}).get(self._shared_history_db_key(db_path))
+        conn = pooled if pooled is not None else sqlite3.connect(db_path, check_same_thread=False)
+        try:
+            with self._conn_lock(conn):
+                cur = conn.cursor()
+                cur.execute("SELECT DISTINCT user_id FROM message_history")
+                return {str(row[0]) for row in cur.fetchall()}
+        except sqlite3.OperationalError:
+            # No message_history table or no user_id column yet: it cannot be told who is in it.
+            return None
+        finally:
+            if pooled is None:
+                conn.close()
+
+    def _shared_history_users_in(self, db_path: str) -> Optional[set]:
+        """User ids with rows in a shared-history file, or None when that cannot be told."""
+        key = os.path.abspath(db_path)
+        with self._shared_history_lock:
+            index = getattr(self, "_shared_history_user_index", None)
+            if index is None:
+                index = self._shared_history_user_index = {}
+            state = self._history_file_state(db_path)
+            if state is None:
+                index.pop(key, None)
+                return set()
+            entry = index.get(key)
+            if entry is not None and entry[0] == state:
+                return entry[1]
+            users = self._read_shared_history_users(db_path)
+            # The state from before the read: if the file changed meanwhile, the next lookup reads it again.
+            index[key] = (state, users)
+            return users
+
+    def _shared_history_db_paths_for_user(self, user_id: Any) -> List[str]:
+        uid = str(user_id)
+        paths = []
+        for db_path in self._list_shared_history_db_paths():
+            users = self._shared_history_users_in(db_path)
+            if users is None or uid in users:
+                paths.append(db_path)
+        return paths
+
+    def _note_shared_history_user(self, db_path: str, user_id: str) -> None:
+        with self._shared_history_lock:
+            entry = getattr(self, "_shared_history_user_index", {}).get(os.path.abspath(db_path))
+            if entry is not None and entry[1] is not None:
+                entry[1].add(str(user_id))
+
+    def _forget_shared_history_users(self, db_path: Optional[str] = None) -> None:
+        with self._shared_history_lock:
+            index = getattr(self, "_shared_history_user_index", None)
+            if not index:
+                return
+            if db_path is None:
+                index.clear()
+            else:
+                index.pop(os.path.abspath(db_path), None)
 
     def _connect_history_db(self, db_path: str, pool_key: str) -> sqlite3.Connection:
         if not hasattr(self, "_db_pool"):
@@ -1804,7 +1963,7 @@ class AgentSystemManager:
                 return int(cur.fetchone()[0] or 0)
 
         max_num = 0
-        for db_path in self._list_shared_history_db_paths():
+        for db_path in self._shared_history_db_paths_for_user(user_id):
             if current_path and os.path.abspath(db_path) == os.path.abspath(current_path):
                 conn = current_conn
                 should_close = False
@@ -1980,7 +2139,7 @@ class AgentSystemManager:
                 rows.append({
                     "msg_number": msg_number,
                     "role": role,
-                    "content": content,
+                    "content": decode_history_content(content),
                     "type": msg_type,
                     "timestamp": timestamp,
                     "model": model,
@@ -2024,13 +2183,17 @@ class AgentSystemManager:
                             (user_id, msg_number, role, content, type, model, timestamp)
                         VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (str(user_id), msg_number, role, content, msg_type, model, timestamp),
+                        (
+                            str(user_id), msg_number, role, self._encode_history_content(content),
+                            msg_type, model, timestamp,
+                        ),
                     )
                     conn.commit()
                 except Exception:
                     conn.rollback()
                     raise
             self._mark_shared_history_dirty(db_path)
+            self._note_shared_history_user(db_path, str(user_id))
             self._record_shared_history_write("insert", {
                 "user_id": str(user_id),
                 "msg_number": msg_number,
@@ -2119,7 +2282,7 @@ class AgentSystemManager:
         return applied
 
     def _shared_history_row_exists(self, user_id: str, msg_number: int, timestamp: Optional[str]) -> bool:
-        for db_path in self._list_shared_history_db_paths():
+        for db_path in self._shared_history_db_paths_for_user(user_id):
             conn, should_close = self._open_history_db_for_read(db_path)
             try:
                 with self._conn_lock(conn):
@@ -2239,7 +2402,7 @@ class AgentSystemManager:
             uid = self._active_user_id()
             latest_timestamp = None
             if uid is not None:
-                for db_path in self._list_shared_history_db_paths():
+                for db_path in self._shared_history_db_paths_for_user(uid):
                     conn, should_close = self._open_history_db_for_read(db_path)
                     try:
                         with self._conn_lock(conn):
@@ -2377,7 +2540,9 @@ class AgentSystemManager:
                         (user_id, msg_number, role, content, type, model, timestamp)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                 """
-                insert_params = (str(uid), next_num, role, content_str, type, model, timestamp)
+                insert_params = (
+                    str(uid), next_num, role, self._encode_history_content(content_str), type, model, timestamp
+                )
             else:
                 insert_sql = """
                     INSERT INTO message_history (msg_number, role, content, type, model, timestamp)
@@ -2391,7 +2556,9 @@ class AgentSystemManager:
                     if not self._history_mode_is_shared():
                         cur.execute("SELECT COALESCE(MAX(msg_number), 0) + 1 FROM message_history")
                         next_num = cur.fetchone()[0]
-                        insert_params = (next_num, role, content_str, type, model, timestamp)
+                        insert_params = (
+                            next_num, role, self._encode_history_content(content_str), type, model, timestamp
+                        )
                     cur.execute(insert_sql, insert_params)
                     conn.commit()
                 except Exception:
@@ -2399,6 +2566,7 @@ class AgentSystemManager:
                     raise
             if self._history_mode_is_shared():
                 self._mark_shared_history_dirty(db_path)
+                self._note_shared_history_user(db_path, str(uid))
                 self._record_shared_history_write("insert", {
                     "user_id": str(uid),
                     "msg_number": next_num,
@@ -2455,7 +2623,7 @@ class AgentSystemManager:
         self._save_message(
             db_conn,
             save_role,
-            output_value,
+            self._output_for_history(output_value) if isinstance(component, Agent) else output_value,
             component_type,
             model_str
         )
@@ -2637,7 +2805,11 @@ class AgentSystemManager:
         if self._history_mode_is_shared():
             uid = str(user_id) if user_id is not None else self._active_user_id()
             rows_with_order = []
-            for db_path in self._list_shared_history_db_paths():
+            db_paths = (
+                self._shared_history_db_paths_for_user(uid) if uid is not None
+                else self._list_shared_history_db_paths()
+            )
+            for db_path in db_paths:
                 sequence = self._shared_history_sequence(db_path) or 0
                 read_conn, should_close = self._open_history_db_for_read(db_path)
                 try:
@@ -2688,6 +2860,7 @@ class AgentSystemManager:
 
                         for row in fetched:
                             row_id = row[0]
+                            row = (row[0], row[1], decode_history_content(row[2])) + tuple(row[3:])
                             if include_model:
                                 _, role, content, msg_number, msg_type, model, timestamp, row_user_id = row
                                 payload = (role, content, msg_number, msg_type, model, timestamp)
@@ -2710,7 +2883,10 @@ class AgentSystemManager:
                 cur.execute("SELECT role, content, msg_number, type, model, timestamp FROM message_history ORDER BY msg_number ASC")
             else:
                 cur.execute("SELECT role, content, msg_number, type, timestamp FROM message_history ORDER BY msg_number ASC")
-            return cur.fetchall()
+            return [
+                (row[0], decode_history_content(row[1])) + tuple(row[2:])
+                for row in cur.fetchall()
+            ]
 
     @_scoped_to_user_id
     def show_history(self, user_id: Optional[str] = None, message_char_limit: int = 2000):
@@ -2790,7 +2966,7 @@ class AgentSystemManager:
             cur = conn.cursor()
             cur.execute("SELECT content FROM message_history ORDER BY id DESC LIMIT 1")
             row = cur.fetchone()
-        return row[0] if row else None
+        return decode_history_content(row[0]) if row else None
     
     def _extract_metadata_from_blocks(self, content):
         if isinstance(content, dict):
@@ -3432,6 +3608,15 @@ class AgentSystemManager:
                 ["period", "period_seconds"],
                 ["history_period", "history_period_seconds"],
                 self.history_period,
+            ),
+            compression=history_setting(
+                "history_compression", ["compression"], ["history_compression"], self.history_compression
+            ),
+            provider_metadata=history_setting(
+                "history_provider_metadata",
+                ["provider_metadata"],
+                ["history_provider_metadata"],
+                self.history_provider_metadata,
             ),
         )
 
@@ -4150,7 +4335,8 @@ class AgentSystemManager:
 
     def _delete_shared_user_rows(self, uid: str) -> None:
         with self._shared_history_lock:
-            for db_path in self._list_shared_history_db_paths():
+            for db_path in self._shared_history_db_paths_for_user(uid):
+                self._forget_shared_history_users(db_path)
                 conn = self._connect_history_db(db_path, self._shared_history_db_key(db_path))
                 with self._conn_lock(conn):
                     cur = conn.cursor()
@@ -4886,6 +5072,7 @@ class AgentSystemManager:
             self._db_pool.clear()
         if hasattr(self, "_conn_locks"):
             self._conn_locks.clear()
+        self._forget_shared_history_users()
         self._db_generation = getattr(self, "_db_generation", 0) + 1
         if hasattr(self, "_tls") and getattr(self._tls, "db_conn", None) is not None:
             self._tls.db_conn = None

@@ -66,7 +66,7 @@ def _safe_json_loads(value: Any) -> Any:
 
 
 def _coerce_blocks(content: Any) -> List[dict]:
-    content = _safe_json_loads(content)
+    content = _safe_json_loads(decode_history_content(content))
     if isinstance(content, list):
         return [b if isinstance(b, dict) else {"type": "text", "content": b} for b in content]
     if isinstance(content, dict) and "type" in content:
